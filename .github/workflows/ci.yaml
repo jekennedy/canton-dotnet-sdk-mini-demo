@@ -73,6 +73,9 @@ jobs:
             exit 1
           fi
           "${dpm}" install "${DAML_SDK_VERSION}"
+      - name: Install pinned Splice DARs
+        working-directory: daml
+        run: dpm install package
 
       - name: Build and test with no JDK reachable
         if: matrix.mode == 'Standalone'
