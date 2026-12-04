@@ -1,0 +1,90 @@
+name: Compare Gitlinks build outputs
+on:
+  push:
+    branches: [verify/gitlinks-build-outputs]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out upstream quickstart
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4135fd69c95d8f7d5168374d5b6698c4d5f36e38
+          path: original
+          persist-credentials: false
+      - name: Check out migrated quickstart
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a1496a5ca197f1396f73c4977a782d7737ca55f3
+          path: migrated
+          persist-credentials: false
+      - name: Install the quickstart toolchain
+        uses: actions/setup-dotnet@3e891b0cb619bf60e2c25674b222b8940e2c1c25
+        with:
+          global-json-file: migrated/global.json
+      - name: Install Daml SDK 3.7.1
+        run: |
+          set -euo pipefail
+          curl -fsSL https://get.digitalasset.com/install/install.sh | sh -s -- 3.7.1
+          echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
+          "$HOME/.dpm/bin/dpm" --version
+          "$HOME/.dpm/bin/dpm" install 3.7.1
+      - name: Build with vendored DARs
+        working-directory: original
+        run: dotnet build src/MiniDemo.Contracts/MiniDemo.Contracts.csproj --configuration Release
+      - name: Install the pins twice and check the source tree
+        working-directory: migrated/daml
+        run: |
+          dpm install package
+          dpm install package
+          git status --porcelain
+          git diff --exit-code
+      - name: Build with Gitlinks
+        working-directory: migrated
+        run: dotnet build src/MiniDemo.Contracts/MiniDemo.Contracts.csproj --configuration Release
+      - name: Compare compiled dependency packages and generated C#
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          from zipfile import ZipFile
+          from difflib import unified_diff
+          import re
+          
+          def outputs(root):
+              obj = Path(root, "src/MiniDemo.Contracts/obj/Release/net11.0")
+              project = Path(root, "daml/daml.yaml").read_text()
+              package = re.search(r"^name: (.+)$", project, re.M).group(1)
+              with ZipFile(obj / "DamlBuild/daml.dar") as dar:
+                  manifest = dar.read("META-INF/MANIFEST.MF").decode().replace("\r\n", "\n").replace("\n ", "")
+                  main = re.search(r"^Main-Dalf: (.+)$", manifest, re.M).group(1)
+                  package_id = re.search(r"([0-9a-f]{64})\.dalf$", main).group(1)
+                  dependencies = {Path(n).name: sha256(dar.read(n)).hexdigest()
+                                  for n in dar.namelist() if n.endswith(".dalf") and n != main}
+              bindings = obj / "DamlGenerated"
+              sources = {p.relative_to(bindings).as_posix(): p.read_bytes() for p in bindings.rglob("*.cs")}
+              assert sources and dependencies
+              return package, package_id, dependencies, sources
+          
+          old_name, old_id, old_deps, old_files = outputs("original")
+          new_name, new_id, new_deps, new_files = outputs("migrated")
+          assert old_name != new_name and old_id != new_id
+          assert old_deps == new_deps, "Transitive ledger package contents differ"
+          assert old_files.keys() == new_files.keys(), "Generated C# file paths differ"
+          print(f"Application package: {old_name} ({old_id}) -> {new_name} ({new_id})")
+          print(f"{len(old_deps)} dependency DALFs are byte-identical.")
+          changed = []
+          for name, old in sorted(old_files.items()):
+              new = new_files[name]
+              if old != new:
+                  changed.append(name)
+                  expected = old.replace(old_name.encode(), new_name.encode()).replace(old_id.encode(), new_id.encode())
+                  if expected != new:
+                      print("\n".join(list(unified_diff(expected.decode().splitlines(), new.decode().splitlines(), n=2))[:100]))
+                      raise SystemExit(f"Unexpected generated code difference in {name}")
+          print(f"{len(old_files)} generated C# files compared; {len(changed)} contain only the expected application identity changes.")
+          print("Changed files:", ", ".join(changed))
+          PY
